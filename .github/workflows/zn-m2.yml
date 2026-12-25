@@ -1,20 +1,6 @@
-#
-# https://github.com/P3TERX/Actions-OpenWrt
-#
-# File: .github/workflows/zn-m2.yml
-# Description: Build OpenWrt ZN-M2 firmware (basic + gecoosac-v2) using GitHub Actions
-#
-# Copyright (c) 2019-2024 P3TERX <https://p3terx.com>
-#
-# This is free software, licensed under the MIT License.
-# See /LICENSE for more information.
-#
-
-name: zn-m2 build
+name: zn-m2 easytier build
 
 on:
-  schedule:
-    - cron: '23 19 * * *'   # Daily at 03:23 CST
   workflow_dispatch:
 
 defaults:
@@ -23,166 +9,160 @@ defaults:
 
 permissions:
   contents: write
-  actions: write
 
 env:
   REPO_URL: https://github.com/openwrt-fork/sdf8057-ipq6000.git
   REPO_BRANCH: master
-  FEEDS_CONF: feeds.conf.default
-  CONFIG_FILE: ./config/zn-m2.config
-  DIY_P1_SH: ./scripts/zn-m2/diy-part1.sh
-  DIY_P2_SH: ./scripts/zn-m2/diy-part2.sh
-  DIY_P3_SH: ./scripts/zn-m2/diy-part3.sh
   TZ: Asia/Shanghai
 
 jobs:
-  # Gate for schedule trigger: only build if upstream Passwall has new version
-  check:
-    if: github.event_name == 'schedule'
-    runs-on: ubuntu-22.04
-    outputs:
-      should_build: ${{ steps.check.outputs.should_build }}
-      latest_pkg_sha: ${{ steps.check.outputs.latest_pkg_sha }}
-    steps:
-    - uses: actions/checkout@v7
-
-    - uses: actions/cache/restore@v6
-      with:
-        path: /tmp/passwall-cache
-        key: passwall-packages-sha
-        restore-keys: passwall-packages-sha
-
-    - name: Check upstream updates
-      id: check
-      env:
-        GH_TOKEN: ${{ github.token }}
-      run: bash .github/scripts/zn-m2/check-upstream.sh
-
   build:
-    needs: check
-    if: |
-      always() &&
-      (github.event_name == 'workflow_dispatch' || needs.check.outputs.should_build == 'true')
     runs-on: ubuntu-22.04
+    timeout-minutes: 350
 
     steps:
+      - name: Checkout
+        uses: actions/checkout@v7
 
-    - name: Checkout
-      uses: actions/checkout@v7
+      - name: Setup build environment
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          bash .github/scripts/zn-m2/setup-env.sh
+          sudo apt-get install -y unzip
 
-    - name: Setup build environment
-      env:
-        DEBIAN_FRONTEND: noninteractive
-      run: bash .github/scripts/zn-m2/setup-env.sh
+      - name: Clone OpenWrt source
+        working-directory: /workdir
+        run: |
+          git clone "$REPO_URL" -b "$REPO_BRANCH" openwrt
+          ln -sfn /workdir/openwrt "$GITHUB_WORKSPACE/openwrt"
 
-    - name: Clone source code
-      working-directory: /workdir
-      run: |
-        git clone $REPO_URL -b $REPO_BRANCH openwrt
-        ln -sf /workdir/openwrt $GITHUB_WORKSPACE/openwrt
+      - name: Load custom feeds
+        run: |
+          mv feeds.conf.default openwrt/feeds.conf.default
 
-    - name: Load custom feeds
-      run: |
-        [ -e "$FEEDS_CONF" ] && mv "$FEEDS_CONF" openwrt/feeds.conf.default
-        cd openwrt
-        bash "$GITHUB_WORKSPACE/$DIY_P1_SH"
+      - name: Update feeds
+        run: |
+          cd openwrt
+          ./scripts/feeds update -a
 
-    - name: Update feeds
-      run: cd openwrt && ./scripts/feeds update -a
+      - name: Install third-party feeds
+        run: |
+          cd openwrt
+          bash "$GITHUB_WORKSPACE/scripts/zn-m2/diy-part2.sh"
 
-    - name: Modify feeds
-      run: |
-        cd openwrt
-        bash "$GITHUB_WORKSPACE/$DIY_P2_SH"
+      - name: Install feeds
+        run: |
+          cd openwrt
+          ./scripts/feeds install -a
 
-    - name: Install feeds
-      run: cd openwrt && ./scripts/feeds install -a
+      - name: Prepare configuration
+        run: |
+          [ -e files ] && mv files openwrt/files
+          cp config/zn-m2.config openwrt/.config
+          cd openwrt
+          bash "$GITHUB_WORKSPACE/scripts/zn-m2/diy-part3.sh"
+          make defconfig
+          cp .config /tmp/zn-m2-resolved.config
 
-    - name: Load custom configuration
-      run: |
-        [ -e files ] && mv files openwrt/files
-        [ -e "$CONFIG_FILE" ] && cp "$CONFIG_FILE" openwrt/.config
-        cd openwrt
-        bash "$GITHUB_WORKSPACE/$DIY_P3_SH"
-        cp .config /tmp/zn-m2-full.config
+          echo "Checking requested packages..."
+          for pkg in luci-app-passwall luci-app-easytier easytier-noweb kmod-tun luci-compat; do
+            if ! grep -q "^CONFIG_PACKAGE_${pkg}=y" .config; then
+              echo "ERROR: package ${pkg} was not selected"
+              exit 1
+            fi
+            echo "  OK: ${pkg}"
+          done
 
-    - name: Download packages
-      run: |
-        cd openwrt
-        make defconfig
-        make download -j8
-        find dl -size -1024c -exec rm -f {} \;
+          echo "Checking WiFi packages..."
+          if grep -Eq '^CONFIG_PACKAGE_(kmod-ath|kmod-ath10k|kmod-ath11k|ath10k-firmware|ath11k-firmware|wpad)' .config; then
+            echo "ERROR: WiFi package detected in config"
+            grep -E '^CONFIG_PACKAGE_(kmod-ath|kmod-ath10k|kmod-ath11k|ath10k-firmware|ath11k-firmware|wpad)' .config || true
+            exit 1
+          fi
+          echo "  OK: no WiFi packages selected"
 
-    # ============================================================
-    # Build 1: BASIC (without gecoosac)
-    # ============================================================
-    - name: Build BASIC firmware
-      run: |
-        cd openwrt
-        sed -i '/gecoosac/d' .config
-        make defconfig
-        echo "$(nproc) thread compile (basic)"
-        make -j$(nproc) || make -j1 V=s
+      - name: Download packages
+        run: |
+          cd openwrt
+          make download -j8
+          find dl -size -1024c -delete
 
-    - name: Save BASIC firmware
-      run: |
-        cd openwrt/bin/targets/*/*
-        rm -rf packages
-        mkdir -p /tmp/firmware-basic
-        cp -a . /tmp/firmware-basic/
+      - name: Build firmware
+        run: |
+          cd openwrt
+          echo "$(nproc) thread compile"
+          make -j"$(nproc)" || make -j1 V=s
 
-    # ============================================================
-    # Build 2: GECOSAC-V2 (with gecoosac, incremental)
-    # ============================================================
-    - name: Build GECOSAC firmware (incremental)
-      run: |
-        cd openwrt
-        cp /tmp/zn-m2-full.config .config
-        make defconfig
-        echo "$(nproc) thread compile (gecoosac-v2, incremental)"
-        make -j$(nproc) || make -j1 V=s
+      - name: Collect firmware
+        run: |
+          FIRMWARE_DIR=$(find openwrt/bin/targets -maxdepth 2 -type d -name generic | head -n1)
+          test -n "$FIRMWARE_DIR"
+          echo "Firmware directory: $FIRMWARE_DIR"
+          ls -lh "$FIRMWARE_DIR"
 
-    # ============================================================
-    # Organize & Publish
-    # ============================================================
-    - name: Organize firmware files
-      run: bash .github/scripts/zn-m2/organize-firmware.sh
+          FACTORY=$(ls "$FIRMWARE_DIR"/*zn_m2*squashfs-nand-factory.ubi | head -n1)
+          SYSUPGRADE=$(ls "$FIRMWARE_DIR"/*zn_m2*squashfs-nand-sysupgrade.bin | head -n1)
+          MANIFEST=$(ls "$FIRMWARE_DIR"/*.manifest | head -n1)
+          test -s "$FACTORY"
+          test -s "$SYSUPGRADE"
+          test -s "$MANIFEST"
 
-    - name: Generate release info
-      id: tag
-      run: bash .github/scripts/zn-m2/generate-release.sh
+          mkdir -p /tmp/release-firmware
+          cp "$FACTORY" /tmp/release-firmware/openwrt-zn-m2-easytier-passwall-factory.ubi
+          cp "$SYSUPGRADE" /tmp/release-firmware/openwrt-zn-m2-easytier-passwall-sysupgrade.bin
+          cp "$MANIFEST" /tmp/release-firmware/openwrt-zn-m2-easytier-passwall.manifest
+          cp /tmp/zn-m2-resolved.config /tmp/release-firmware/build.config
+          (
+            cd /tmp/release-firmware
+            sha256sum openwrt-zn-m2-* > sha256sums
+          )
+          cat /tmp/release-firmware/sha256sums
 
-    - name: Upload firmware to release
-      uses: softprops/action-gh-release@v3
-      if: success()
-      env:
-        GITHUB_TOKEN: ${{ github.token }}
-      with:
-        name: ${{ steps.tag.outputs.release_name }}
-        tag_name: ${{ steps.tag.outputs.release_tag }}
-        body_path: release.txt
-        files: /tmp/release-firmware/*
+      - name: Generate release notes
+        id: meta
+        run: |
+          DATE=$(date +%Y%m%d-%H%M%S)
+          TAG="zn-m2-easytier-${DATE}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "name=ZN-M2 EasyTier + Passwall (${DATE})" >> "$GITHUB_OUTPUT"
 
-    - name: Save packages SHA cache
-      if: success()
-      env:
-        GH_TOKEN: ${{ github.token }}
-      run: |
-        LATEST_SHA=$(gh api repos/Openwrt-Passwall/openwrt-passwall-packages/commits/main --jq .sha)
-        mkdir -p /tmp/passwall-cache
-        echo "$LATEST_SHA" > /tmp/passwall-cache/packages-sha
-        echo "CACHE_KEY=passwall-packages-sha-$LATEST_SHA" >> $GITHUB_ENV
+          {
+            echo "## ZN-M2 EasyTier + Passwall 固件"
+            echo ""
+            echo "- 设备：兆能 ZN-M2（原厂 256 MB 内存版本）"
+            echo "- 无线：不包含 WiFi 驱动和无线组件"
+            echo "- 代理：Passwall（Xray / Sing-Box / Hysteria / ChinaDNS-NG）"
+            echo "- 组网：EasyTier（easytier-noweb：easytier-core + easytier-cli）"
+            echo "- 管理：LuCI + Argon 主题 + ttyd"
+            echo "- 后台：http://192.168.1.1 ，用户名 root，默认密码 password"
+            echo ""
+            echo "### 刷机文件"
+            echo "- U-Boot Web 刷入：\`openwrt-zn-m2-easytier-passwall-factory.ubi\`"
+            echo "- OpenWrt 内升级：\`openwrt-zn-m2-easytier-passwall-sysupgrade.bin\`"
+            echo "- 不要刷入 initramfs 镜像。"
+            echo ""
+            echo "### SHA256"
+            echo '```'
+            cat /tmp/release-firmware/sha256sums
+            echo '```'
+          } > release.txt
+          cat release.txt
 
-    - uses: actions/cache/save@v6
-      if: success()
-      with:
-        path: /tmp/passwall-cache
-        key: ${{ env.CACHE_KEY }}
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zn-m2-easytier-firmware
+          path: /tmp/release-firmware/*
+          if-no-files-found: error
 
-    - name: Delete old workflows runs
-      if: success()
-      uses: ophub/delete-releases-workflows@v0.1.0
-      with:
-        delete_workflows: true
-        workflows_keep_day: 3
-        gh_token: ${{ github.token }}
+      - name: Publish release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: ${{ steps.meta.outputs.name }}
+          body_path: release.txt
+          files: /tmp/release-firmware/*
+          draft: false
+          prerelease: false
+          make_latest: true
